@@ -18,6 +18,7 @@ namespace Ps5Vm
         private readonly byte[] ram = new byte[MemoryBytes];
         private readonly uint[] registers = new uint[32];
         private readonly Queue<byte> uartInput = new Queue<byte>();
+        private readonly Queue<uint> efiInput = new Queue<uint>();
         private readonly Action<byte> uartOutput;
         private ulong timer;
         private ulong timerCompare;
@@ -26,15 +27,24 @@ namespace Ps5Vm
         private uint privilege = 3;
         private bool waiting;
         private bool efiApplication;
+        private bool efiWaitingForKey;
+        private const uint EfiInvalidParameter = 0x80000002;
+        private const uint EfiUnsupported = 0x80000003;
+        private const uint EfiNotReady = 0x80000006;
         private const uint EfiSystemTable = RamBase + 0x1000;
         private const uint EfiTextProtocol = RamBase + 0x1100;
         private const uint EfiTextMode = RamBase + 0x1200;
+        private const uint EfiInputProtocol = RamBase + 0x1300;
+        private const uint EfiBootServices = RamBase + 0x1400;
+        private const uint EfiWaitForKey = RamBase + 0x1500;
         private const uint EfiServices = RamBase + 0x2000;
+        private const uint EfiFinalService = EfiServices + 13 * 4;
 
         public uint ProgramCounter { get; private set; } = RamBase;
         public ulong Cycles { get; private set; }
         public string StopReason { get; private set; }
         public bool Running => StopReason == null;
+        public bool WaitingForEfiKey => efiWaitingForKey;
 
         public Rv32Machine(byte[] image, byte[] deviceTree, Action<byte> uartOutput) : this(uartOutput)
         {
@@ -63,19 +73,31 @@ namespace Ps5Vm
             vm.registers[10] = 1;
             vm.registers[11] = EfiSystemTable;
 
-            // Minimal EFI_SYSTEM_TABLE and EFI_SIMPLE_TEXT_OUTPUT_PROTOCOL for test firmware applications.
+            // Console protocols exposed by this RV32 EFI application runner.
             vm.WriteRam(EfiSystemTable, 4, 0x20494249);
             vm.WriteRam(EfiSystemTable + 4, 4, 0x54535953);
             vm.WriteRam(EfiSystemTable + 8, 4, 0x00020000);
             vm.WriteRam(EfiSystemTable + 12, 4, 72);
+            vm.WriteRam(EfiSystemTable + 32, 4, 1);
+            vm.WriteRam(EfiSystemTable + 36, 4, EfiInputProtocol);
             vm.WriteRam(EfiSystemTable + 40, 4, 1);
             vm.WriteRam(EfiSystemTable + 44, 4, EfiTextProtocol);
             vm.WriteRam(EfiSystemTable + 48, 4, 1);
             vm.WriteRam(EfiSystemTable + 52, 4, EfiTextProtocol);
+            vm.WriteRam(EfiSystemTable + 60, 4, EfiBootServices);
             for (uint service = 0; service < 9; service++)
                 vm.WriteRam(EfiTextProtocol + 4 * service, 4, EfiServices + 4 * (service + 1));
             vm.WriteRam(EfiTextProtocol + 36, 4, EfiTextMode);
             vm.WriteRam(EfiTextMode, 4, 1);
+            vm.WriteRam(EfiInputProtocol, 4, EfiServices + 10 * 4);
+            vm.WriteRam(EfiInputProtocol + 4, 4, EfiServices + 11 * 4);
+            vm.WriteRam(EfiInputProtocol + 8, 4, EfiWaitForKey);
+            vm.WriteRam(EfiBootServices, 4, 0x544f4f42);
+            vm.WriteRam(EfiBootServices + 4, 4, 0x56524553);
+            vm.WriteRam(EfiBootServices + 8, 4, 0x00020000);
+            vm.WriteRam(EfiBootServices + 12, 4, 76);
+            vm.WriteRam(EfiBootServices + 60, 4, EfiServices + 12 * 4);
+            vm.WriteRam(EfiBootServices + 72, 4, EfiServices + 13 * 4);
             return vm;
         }
 
@@ -93,11 +115,11 @@ namespace Ps5Vm
                 return;
             }
 
-            uint result = 0x80000003; // EFI_UNSUPPORTED
+            uint result = EfiUnsupported;
             if (operation == 2 || operation == 3)
             {
                 uint address = registers[11];
-                result = 0x80000002; // EFI_INVALID_PARAMETER
+                result = EfiInvalidParameter;
                 for (int i = 0; i < 4096 && IsRam(address, 2); i++, address += 2)
                 {
                     uint character = ReadRam(address, 2);
@@ -117,13 +139,62 @@ namespace Ps5Vm
                 WriteRam(registers[13], 4, 25);
                 result = 0;
             }
+            else if (operation >= 10)
+            {
+                if (operation == 12 && registers[10] == 1
+                    && IsRam(registers[11], 4) && ReadRam(registers[11], 4) == EfiWaitForKey
+                    && IsRam(registers[12], 4) && efiInput.Count == 0)
+                {
+                    efiWaitingForKey = true;
+                    return;
+                }
+                result = RunEfiInputService(operation);
+            }
 
             registers[10] = result;
             ProgramCounter = registers[1];
         }
 
+        private uint RunEfiInputService(uint operation)
+        {
+            uint target = registers[11];
+            switch (operation)
+            {
+                case 10:
+                    efiInput.Clear();
+                    return 0;
+                case 11:
+                    if (!IsRam(target, 4)) return EfiInvalidParameter;
+                    if (efiInput.Count == 0) return EfiNotReady;
+                    WriteRam(target, 4, efiInput.Dequeue());
+                    return 0;
+                case 12:
+                    uint index = registers[12];
+                    if (registers[10] != 1 || !IsRam(target, 4) || !IsRam(index, 4)
+                        || ReadRam(target, 4) != EfiWaitForKey)
+                        return EfiInvalidParameter;
+                    WriteRam(index, 4, 0);
+                    return 0;
+                case 13:
+                    if (registers[10] != EfiWaitForKey) return EfiInvalidParameter;
+                    return efiInput.Count == 0 ? EfiNotReady : 0;
+                default:
+                    return EfiUnsupported;
+            }
+        }
+
+        public bool SendEfiKey(ushort scanCode, char character = '\0')
+        {
+            if (!efiApplication || !Running || efiInput.Count >= 4096 || (scanCode == 0 && character == '\0'))
+                return false;
+            efiInput.Enqueue(scanCode | (uint)character << 16);
+            return true;
+        }
+
         public bool SendInput(byte value)
         {
+            if (efiApplication)
+                return value == 27 ? SendEfiKey(0x17) : SendEfiKey(0, (char)value);
             if (uartInput.Count >= 4096)
                 return false;
 
@@ -133,9 +204,10 @@ namespace Ps5Vm
 
         public int RunSlice(int instructions, uint elapsedMicroseconds)
         {
-            if (instructions <= 0 || !Running)
+            if (instructions <= 0 || !Running || (efiWaitingForKey && efiInput.Count == 0))
                 return 0;
 
+            efiWaitingForKey = false;
             timer += elapsedMicroseconds;
             if (timerCompare != 0 && timer >= timerCompare)
             {
@@ -148,7 +220,7 @@ namespace Ps5Vm
             if (waiting)
                 return 0;
             int executed = 0;
-            while (executed < instructions && Running && !waiting)
+            while (executed < instructions && Running && !waiting && !efiWaitingForKey)
             {
                 if ((mip & mie & TimerInterrupt) != 0 &&
                     (privilege < 3 || (mstatus & InterruptEnabled) != 0))
@@ -330,7 +402,7 @@ namespace Ps5Vm
             unchecked
             {
                 uint pc = ProgramCounter;
-                if (efiApplication && pc >= EfiServices && pc <= EfiServices + 36 && (pc & 3) == 0)
+                if (efiApplication && pc >= EfiServices && pc <= EfiFinalService && (pc & 3) == 0)
                 {
                     RunEfiService(pc);
                     return;

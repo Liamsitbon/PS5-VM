@@ -1,6 +1,7 @@
 using System;
 using System.Diagnostics;
 using System.IO;
+using System.Linq;
 using System.Net;
 using System.Text;
 using Ps5Vm;
@@ -11,6 +12,17 @@ internal static class Verify
     {
         if (args.Length == 2 && args[0] == "--efi")
             return CheckEfi(args[1]);
+        if (args.Length == 2 && args[0] == "--efi-input")
+            return CheckEfiInput(args[1]);
+        if (args.Length == 2 && args[0] == "--list-media")
+        {
+            var paths = GuestMediaCatalog.Find(args[1], true);
+            Console.WriteLine(System.Text.Json.JsonSerializer.Serialize(paths.Select(path => new {
+                path,
+                disk = GuestMediaCatalog.HasExtension(path, ".iso") ? GuestMediaCatalog.FindPairedDisk(path) : null
+            })));
+            return 0;
+        }
         if (args.Length == 3 && args[0] == "--remote")
             return CheckRemote(args[1], args[2]);
         if (args.Length != 2)
@@ -92,6 +104,27 @@ internal static class Verify
         Console.WriteLine(output.ToString());
         Console.WriteLine(vm.StopReason);
         return output.ToString().Contains("Hello from RV32 EFI!") &&
+            vm.StopReason == "EFI application returned 0x00000000" ? 0 : 1;
+    }
+
+    private static int CheckEfiInput(string file)
+    {
+        var output = new StringBuilder();
+        var vm = Rv32Machine.StartEfi(File.ReadAllBytes(file), value => output.Append((char)value));
+        vm.RunSlice(50000, 1000);
+        ulong pausedCycles = vm.Cycles;
+        if (!vm.WaitingForEfiKey || !output.ToString().Contains("Press Left, then q") ||
+            vm.RunSlice(50000, 1000) != 0 || vm.Cycles != pausedCycles)
+            return 1;
+        if (!vm.SendEfiKey(4))
+            return 1;
+        vm.RunSlice(50000, 1000);
+        if (!vm.WaitingForEfiKey || !vm.SendEfiKey(0, 'q'))
+            return 1;
+        vm.RunSlice(50000, 1000);
+        Console.WriteLine(output.ToString());
+        Console.WriteLine(vm.StopReason);
+        return !vm.WaitingForEfiKey && output.ToString().Contains("EFI keyboard OK") &&
             vm.StopReason == "EFI application returned 0x00000000" ? 0 : 1;
     }
 

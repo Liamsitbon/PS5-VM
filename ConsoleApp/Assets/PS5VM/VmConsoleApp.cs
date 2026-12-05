@@ -2,7 +2,6 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.IO;
-using System.Linq;
 using System.Text;
 using UnityEngine;
 
@@ -15,9 +14,11 @@ namespace Ps5Vm
             internal readonly string Label;
             internal readonly string ImagePath;
             internal readonly string Location;
-            internal bool IsEfi => ExtensionIs(ImagePath, ".efi");
-            internal bool IsIso => ExtensionIs(ImagePath, ".iso");
-            internal bool IsPc => IsIso || ExtensionIs(ImagePath, ".img");
+            internal bool IsEfi => GuestMediaCatalog.HasExtension(ImagePath, ".efi");
+            internal bool IsIso => GuestMediaCatalog.HasExtension(ImagePath, ".iso");
+            internal bool IsPc => IsIso || GuestMediaCatalog.HasExtension(ImagePath, ".img");
+            internal string MediaType => ImagePath == null ? "Self-test" : IsEfi ? "RV32 EFI" :
+                IsIso ? "PC installer" : IsPc ? "PC raw disk" : "RV32 image";
             internal Guest(string label, string imagePath, string location)
             {
                 Label = label;
@@ -50,6 +51,10 @@ namespace Ps5Vm
         private int terminalRevision = -1;
         private bool paused, commandFocus, captureKeyboard;
         private bool navigationHeld, lastVertical;
+        private bool showingMedia;
+        private string externalMediaRoot = "";
+        private string mediaRootDraft = "";
+        private ushort controllerEfiKey;
         private string notice = "";
         private string command = "";
         private string terminalText = "";
@@ -68,6 +73,7 @@ namespace Ps5Vm
         }
 
         private string MediaDirectory => Path.Combine(Application.streamingAssetsPath, "PS5VM");
+        private string SavedMediaRoot => Path.Combine(Application.persistentDataPath, "media-root.txt");
         private string[] Commands => active?.IsEfi == true || active?.IsPc == true ? EfiCommands :
             active?.ImagePath == null ? DemoCommands : LinuxCommands;
 
@@ -80,49 +86,70 @@ namespace Ps5Vm
 
         private void RefreshGuests()
         {
+            string selected = guests.Count > 0 ? guests[guestIndex].ImagePath : null;
             guests.Clear();
             guests.Add(new Guest("Guest self-test", null, "Built in"));
             try
             {
-                AddGuests(MediaDirectory, "App content");
-                AddGuests(Path.Combine(Application.persistentDataPath, "GuestMedia"), "App storage");
-                string rootSetting = Path.Combine(MediaDirectory, "media-root.txt");
-                if (File.Exists(rootSetting))
-                {
-                    var root = new FileInfo(rootSetting);
-                    if (root.Length > 2048)
-                        throw new IOException("The guest media setting is larger than 2 KiB.");
-                    string path = File.ReadAllText(root.FullName).Trim();
-                    if (!Path.IsPathRooted(path))
-                        throw new IOException("The configured guest media folder must be absolute.");
-                    AddGuests(path, "Approved media");
-                }
+                AddGuests(MediaDirectory, "App content", false);
+                AddGuests(Path.Combine(Application.persistentDataPath, "GuestMedia"), "App storage", true);
+                string setting = File.Exists(SavedMediaRoot) ? SavedMediaRoot : Path.Combine(MediaDirectory, "media-root.txt");
+                externalMediaRoot = File.Exists(setting) ? Encoding.UTF8.GetString(ReadLimited(setting, 2048)).Trim() : "";
                 notice = "";
+                if (externalMediaRoot.Length > 0)
+                {
+                    if (!Path.IsPathFullyQualified(externalMediaRoot))
+                        throw new IOException("The configured USB or SSD folder must be an absolute path.");
+                    if (!Directory.Exists(externalMediaRoot))
+                        throw new IOException("The configured USB or SSD folder is unavailable.");
+                    AddGuests(externalMediaRoot, "USB / SSD", true);
+                }
             }
             catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
                 error is ArgumentException || error is NotSupportedException)
             {
                 notice = error.Message;
             }
-            guestIndex = Mathf.Clamp(guestIndex, 0, guests.Count - 1);
+            guestIndex = Math.Max(0, guests.FindIndex(guest => guest.ImagePath == selected));
             topGuest = 0;
             EnsureSelectionVisible();
         }
 
-        private static bool ExtensionIs(string path, string extension)
+        private void AddGuests(string folder, string location, bool scanBundles)
         {
-            return string.Equals(Path.GetExtension(path), extension, StringComparison.OrdinalIgnoreCase);
+            foreach (string path in GuestMediaCatalog.Find(folder, scanBundles))
+            {
+                if (!guests.Exists(guest => guest.ImagePath == path))
+                    guests.Add(new Guest(Path.GetFileName(path), path, location));
+            }
         }
 
-        private void AddGuests(string folder, string location)
+        private void SaveMediaRoot(bool clear)
         {
-            if (!Directory.Exists(folder)) return;
-            foreach (string path in Directory.EnumerateFiles(folder).Where(path =>
-                ExtensionIs(path, ".bin") || ExtensionIs(path, ".efi") ||
-                ExtensionIs(path, ".img") || ExtensionIs(path, ".iso"))
-                .OrderBy(Path.GetFileName, StringComparer.OrdinalIgnoreCase).Take(32))
+            try
             {
-                guests.Add(new Guest(Path.GetFileName(path), path, location));
+                if (clear)
+                {
+                    File.Delete(SavedMediaRoot);
+                }
+                else
+                {
+                    string path = mediaRootDraft.Trim();
+                    if (!Path.IsPathFullyQualified(path))
+                        throw new IOException("Enter an absolute path to a readable mounted folder.");
+                    path = Path.GetFullPath(path);
+                    if (!Directory.Exists(path))
+                        throw new IOException("The USB or SSD folder is unavailable.");
+                    File.WriteAllText(SavedMediaRoot, path, new UTF8Encoding(false));
+                }
+                RefreshGuests();
+                showingMedia = false;
+                captureKeyboard = false;
+            }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
+                error is ArgumentException || error is NotSupportedException)
+            {
+                notice = error.Message;
             }
         }
 
@@ -161,7 +188,7 @@ namespace Ps5Vm
                 }
                 terminal.Clear();
                 remote?.ClearInput();
-                if (remote != null && (guest.IsPc || guest.IsEfi))
+                if (remote != null && guest.IsPc)
                     remote.InputAllowed = false;
                 active = guest;
                 vm = nextMachine;
@@ -193,10 +220,18 @@ namespace Ps5Vm
 
         private void SendCommand(string input)
         {
-            if (vm == null || !vm.Running || active?.IsEfi == true) return;
+            if (vm == null || !vm.Running) return;
             string text = input ?? "";
-            foreach (byte value in Encoding.ASCII.GetBytes(text))
-                if (!vm.SendInput(value)) return;
+            if (active?.IsEfi == true)
+            {
+                foreach (char value in text)
+                    if (!vm.SendEfiKey(0, value)) return;
+            }
+            else
+            {
+                foreach (byte value in Encoding.ASCII.GetBytes(text))
+                    if (!vm.SendInput(value)) return;
+            }
             vm.SendInput(13);
             command = "";
         }
@@ -276,7 +311,7 @@ namespace Ps5Vm
         private void UpdateRemote()
         {
             if (remote == null) return;
-            if (vm != null && vm.Running && active?.IsEfi != true)
+            if (vm != null && vm.Running)
             {
                 if (!paused)
                     for (int i = 0; i < 256 && remote.TryDequeue(out byte value); i++)
@@ -305,6 +340,7 @@ namespace Ps5Vm
             pc?.Dispose();
             pc = null;
             controllerKey = KeyCode.None;
+            controllerEfiKey = 0;
             pointerButtons = 0;
         }
 
@@ -322,6 +358,20 @@ namespace Ps5Vm
 
         private void ReadController()
         {
+            if (showingMedia)
+            {
+                if (Input.GetKeyDown(KeyCode.JoystickButton1))
+                {
+                    showingMedia = false;
+                    captureKeyboard = false;
+                }
+                return;
+            }
+            if (active?.IsEfi == true && vm?.Running == true)
+            {
+                ReadEfiController();
+                return;
+            }
             if (pc != null)
             {
                 if (Input.GetKeyDown(KeyCode.JoystickButton2)) PauseOrResume();
@@ -381,6 +431,39 @@ namespace Ps5Vm
                 vm.SendInput(3);
         }
 
+        private void ReadEfiController()
+        {
+            if (Input.GetKeyDown(KeyCode.JoystickButton2)) PauseOrResume();
+            if (Input.GetKeyDown(KeyCode.JoystickButton3)) End();
+            if (vm == null || paused) return;
+            if (Input.GetKeyDown(KeyCode.JoystickButton0)) vm.SendInput(13);
+            if (Input.GetKeyDown(KeyCode.JoystickButton1)) vm.SendEfiKey(0x17);
+
+            float x = Input.GetAxisRaw("PS5 VM Stick X");
+            float y = Input.GetAxisRaw("PS5 VM Stick Y");
+            ushort scan = 0;
+            if (Mathf.Abs(y) > 0.6f)
+                scan = (ushort)(y > 0 ? 1 : 2);
+            else if (Mathf.Abs(x) > 0.6f)
+                scan = (ushort)(x > 0 ? 3 : 4);
+            if (scan != 0 && scan != controllerEfiKey)
+                vm.SendEfiKey(scan);
+            controllerEfiKey = scan;
+        }
+
+        private static ushort EfiScanCode(KeyCode key)
+        {
+            switch (key)
+            {
+                case KeyCode.UpArrow: return 1;
+                case KeyCode.DownArrow: return 2;
+                case KeyCode.RightArrow: return 3;
+                case KeyCode.LeftArrow: return 4;
+                case KeyCode.Escape: return 0x17;
+                default: return 0;
+            }
+        }
+
         private static GUIStyle LabelStyle(int size, Color color, bool strong = false)
         {
             return new GUIStyle(GUI.skin.label) {
@@ -435,11 +518,12 @@ namespace Ps5Vm
             GUI.Label(new Rect(54, 88, 770, 26), subtitle, mutedStyle);
             if (Button(new Rect(467, 48, 161, 32), remote == null ? "Start remote" : "Stop remote"))
                 ToggleRemote();
-            if (remote != null && pc == null && active?.IsEfi != true && Button(new Rect(637, 48, 179, 32),
+            if (remote != null && pc == null && Button(new Rect(637, 48, 179, 32),
                 remote.InputAllowed ? "Disable remote input" : "Allow remote input"))
                 remote.InputAllowed = !remote.InputAllowed;
             string status = pc != null ? pc.StopReason ?? (paused ? "Paused" : "Running") :
-                vm == null ? "Ready" : !vm.Running ? vm.StopReason : paused ? "Paused" : "Running";
+                vm == null ? "Ready" : !vm.Running ? vm.StopReason : paused ? "Paused" :
+                vm.WaitingForEfiKey ? "Waiting for an EFI key" : "Running";
             GUI.Label(new Rect(840, 55, 380, 34), status, labelStyle);
             GUI.Label(new Rect(840, 89, 380, 23),
                 pc != null ? "i386 / i586    •    128 MiB RAM" :
@@ -447,9 +531,12 @@ namespace Ps5Vm
                 $"PC 0x{vm.ProgramCounter:X8}    •    {vm.Cycles:N0} guest cycles", mutedStyle);
 
             DrawGuests();
-            if (pc != null) DrawPc();
+            if (showingMedia) DrawMediaSettings();
+            else if (pc != null) DrawPc();
             else DrawTerminal();
-            string controls = pc != null ?
+            string controls = active?.IsEfi == true && vm?.Running == true ?
+                "EFI controls   Stick: arrow keys   |   Confirm: Enter   |   Back: Escape   |   Square: pause   |   Triangle: stop" :
+                pc != null ?
                 "Click the VGA display for mouse input   |   Controller: stick sends arrow keys, confirm sends Enter" :
                 "Controller   Stick: select   |   Confirm: boot / send   |   Back: switch panel   |   Square: pause   |   Triangle: Ctrl+C";
             GUI.Label(new Rect(52, 661, 1180, 30), notice.Length > 0 ? notice : controls, mutedStyle);
@@ -459,7 +546,13 @@ namespace Ps5Vm
         private void DrawGuests()
         {
             Fill(new Rect(51, 126, 315, 514), Panel);
-            GUI.Label(new Rect(68, 142, 160, 30), "Guest images", labelStyle);
+            GUI.Label(new Rect(68, 142, 102, 30), "Guests", labelStyle);
+            if (Button(new Rect(169, 143, 87, 30), "USB / SSD", showingMedia))
+            {
+                showingMedia = !showingMedia;
+                mediaRootDraft = externalMediaRoot;
+                captureKeyboard = false;
+            }
             if (Button(new Rect(265, 143, 85, 30), "Refresh")) RefreshGuests();
             int limit = Math.Min(6, guests.Count - topGuest);
             for (int row = 0; row < limit; row++)
@@ -486,12 +579,15 @@ namespace Ps5Vm
             if (Button(new Rect(167, 397, 90, 35), paused ? "Resume" : "Pause")) PauseOrResume();
             if (Button(new Rect(263, 397, 86, 35), "Stop")) End();
 
-            GUI.Label(new Rect(68, 446, 240, 27), "Guest commands", labelStyle);
+            var selected = guests[guestIndex];
+            GUI.Label(new Rect(68, 440, 280, 23), $"{selected.MediaType}   ·   {selected.Location}", mutedStyle);
             var commands = Commands;
+            if (commands.Length > 0)
+                GUI.Label(new Rect(68, 468, 240, 27), "Guest commands", labelStyle);
             for (int i = 0; i < commands.Length; i++)
             {
                 int x = 68 + (i % 2) * 143;
-                int y = 479 + (i / 2) * 39;
+                int y = 502 + (i / 2) * 39;
                 if (Button(new Rect(x, y, 136, 33), commands[i], commandFocus && i == commandIndex))
                 {
                     commandFocus = true;
@@ -499,6 +595,28 @@ namespace Ps5Vm
                     SendCommand(commands[i]);
                 }
             }
+        }
+
+        private void DrawMediaSettings()
+        {
+            Fill(new Rect(383, 126, 845, 514), Panel);
+            GUI.Label(new Rect(400, 142, 600, 28), "External guest media", labelStyle);
+            if (Button(new Rect(1116, 143, 94, 30), "Back"))
+            {
+                showingMedia = false;
+                captureKeyboard = false;
+                return;
+            }
+
+            GUI.Label(new Rect(400, 187, 800, 30), "Mounted USB or SSD folder", labelStyle);
+            GUI.SetNextControlName("ExternalRoot");
+            mediaRootDraft = GUI.TextField(new Rect(400, 226, 810, 35), mediaRootDraft, 512, fieldStyle);
+            captureKeyboard = GUI.GetNameOfFocusedControl() == "ExternalRoot";
+            if (Button(new Rect(400, 278, 154, 34), "Use folder", true)) SaveMediaRoot(false);
+            if (Button(new Rect(564, 278, 208, 34), "Use packaged default")) SaveMediaRoot(true);
+            GUI.Label(new Rect(400, 336, 810, 25), "PC installers use a matching .img file for the writable guest disk.", mutedStyle);
+            GUI.Label(new Rect(400, 369, 810, 25), "Custom RV32 EFI apps can be loose .efi files or EFI/BOOT/BOOTRISCV32.EFI.", mutedStyle);
+            GUI.Label(new Rect(400, 402, 810, 25), "Stop the guest before removing a drive with a writable disk image.", mutedStyle);
         }
 
         private void DrawPc()
@@ -546,6 +664,15 @@ namespace Ps5Vm
             GUI.SetNextControlName("GuestCommand");
             captureKeyboard = GUI.GetNameOfFocusedControl() == "GuestCommand";
             Event e = Event.current;
+            if (active?.IsEfi == true && vm?.Running == true && e.type == EventType.KeyDown)
+            {
+                ushort scan = EfiScanCode(e.keyCode);
+                if (scan != 0 && (scan == 0x17 || !captureKeyboard))
+                {
+                    vm.SendEfiKey(scan);
+                    e.Use();
+                }
+            }
             if (captureKeyboard && e.type == EventType.KeyDown &&
                 (e.keyCode == KeyCode.Return || e.keyCode == KeyCode.KeypadEnter))
             {

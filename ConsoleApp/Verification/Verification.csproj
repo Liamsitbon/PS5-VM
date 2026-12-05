@@ -12,6 +12,7 @@
     <Compile Include="../Assets/PS5VM/RemoteSerial.cs" Link="RemoteSerial.cs" />
     <Compile Include="../Assets/PS5VM/DemoGuest.cs" Link="DemoGuest.cs" />
     <Compile Include="../Assets/PS5VM/TerminalOutput.cs" Link="TerminalOutput.cs" />
+    <Compile Include="../Assets/PS5VM/GuestMediaCatalog.cs" Link="GuestMediaCatalog.cs" />
     <Compile Include="Verify.cs" />
   </ItemGroup>
 </Project>

@@ -43,8 +43,7 @@ namespace Ps5Vm
             string video = Path.Combine(firmware, "vgabios.bin");
             if (!File.Exists(bios) || !File.Exists(video))
                 throw new IOException("PCFirmware must contain bios.bin and vgabios.bin.");
-            string disk = installer ? Path.ChangeExtension(media, ".img") : media;
-            if (installer && !File.Exists(disk)) disk = null;
+            string disk = installer ? GuestMediaCatalog.FindPairedDisk(media) : media;
             if (!File.Exists(media) || new FileInfo(media).Length == 0 ||
                 (disk != null && new FileInfo(disk).Length % 512 != 0))
                 throw new IOException("PC guests need a readable ISO or a raw sector-aligned disk image.");

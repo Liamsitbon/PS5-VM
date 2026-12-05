@@ -18,7 +18,9 @@ The script verifies the upstream archive's SHA-256. Select **Linux 6.8 RV32 → 
 
 The app lists flat RV32IMA no-MMU boot images named `*.bin`. The image loads at guest address `0x80000000`. The machine supplies a single hart, 64 MiB RAM, a serial UART, a CLINT timer and a power-control device. Put a same-name `.dtb` alongside a guest image to provide a matching device tree. Otherwise the app uses the supplied 64 MiB board tree.
 
-The guest list reads the application content under `Assets/StreamingAssets/PS5VM` and the application's persistent `GuestMedia` folder. For external media exposed by an authorized platform API as a readable directory, package its absolute path in `Assets/StreamingAssets/PS5VM/media-root.txt`. The app reads that folder directly. Access to removable USB and expansion M.2 storage depends on the permissions and filesystem APIs available to the installed PS5 title. External access has not been verified on a console.
+The guest list reads the application content under `Assets/StreamingAssets/PS5VM` and the application's persistent `GuestMedia` folder. For external media exposed to the application by an authorized platform API, open **USB / SSD**, enter the mounted folder's absolute path and choose **Use folder**. The app remembers the selection and uses it after a restart. **Refresh** scans again when media is mounted, and **Use packaged default** restores the path from `Assets/StreamingAssets/PS5VM/media-root.txt` if the build supplies one.
+
+You can put guest files in the mounted folder itself or create a `PS5VM` library containing one folder per guest. The app offers `.iso` installers and raw `.img` disks as separate boot selections. Select an installer to attach its matching disk, then select the disk to boot the installed guest. RV32 EFI apps can be loose `.efi` files, `EFI/BOOT/BOOTRISCV32.EFI`, or `esp/EFI/BOOT/BOOTRISCV32.EFI` in a guest folder. Access to physical USB or expansion M.2 media still requires validation on a PS5 development kit.
 
 ## Remote serial console
 
@@ -39,7 +41,7 @@ The client authenticates the server certificate and prompts for the session code
 
 ## Custom RV32 EFI application
 
-The console can load an RV32 PE32 EFI application at base address `0x80200000` with a minimal virtual EFI system table. The implemented services are text output, string testing and an 80×25 mode query. The runner executes in the guest interpreter and records the application's return status. Supported inputs use the RV32IMA instruction set and either the fixed preferred base or PE HIGHLOW relocations. This EFI environment is for small custom applications. It needs additional firmware services and CPU backends for PC EFI, EFI drivers and OS bootloaders.
+The console can load an RV32 PE32 EFI application at base address `0x80200000` with a minimal virtual EFI system table. It supports text output, string testing, an 80×25 mode query, and basic keyboard input, including `ReadKeyStroke`, `CheckEvent`, and `WaitForEvent` for the console key event. Use the text field to send characters. The controller can send arrow keys, Enter and Escape. The runner executes in the guest interpreter and records the application's return status. Supported inputs use the RV32IMA instruction set and either the fixed preferred base or PE HIGHLOW relocations. PC EFI, EFI drivers and OS bootloaders require further firmware services and CPU backends.
 
 Use LLVM with RISC-V support to assemble the included example:
 
@@ -51,6 +53,8 @@ python3 tools/pack_rv32_efi.py hello.bin "Assets/StreamingAssets/PS5VM/Hello RV3
 ```
 
 Put your own `.efi` in a guest media folder to select it in the application. The wrapper takes a flat program with its entry point in the first instruction. The header layout uses the [UEFI system table specification](https://uefi.org/specs/UEFI/2.11/04_EFI_System_Table.html).
+
+Build `examples/interactive_efi.S` with the same commands to try the virtual console's input. The example waits for Left and then `q`, prints the result, and returns. The verification runner can check the same program automatically using `--efi-input PATH`.
 
 ## Legacy PC and Windows media
 
