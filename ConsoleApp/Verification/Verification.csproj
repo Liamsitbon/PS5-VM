@@ -8,6 +8,8 @@
   </PropertyGroup>
   <ItemGroup>
     <Compile Include="../Assets/PS5VM/Rv32Machine.cs" Link="Rv32Machine.cs" />
+    <Compile Include="../Assets/PS5VM/Rv32Machine.State.cs" Link="Rv32Machine.State.cs" />
+    <Compile Include="../Assets/PS5VM/Rv32SaveState.cs" Link="Rv32SaveState.cs" />
     <Compile Include="../Assets/PS5VM/Rv32EfiImage.cs" Link="Rv32EfiImage.cs" />
     <Compile Include="../Assets/PS5VM/RemoteSerial.cs" Link="RemoteSerial.cs" />
     <Compile Include="../Assets/PS5VM/DemoGuest.cs" Link="DemoGuest.cs" />

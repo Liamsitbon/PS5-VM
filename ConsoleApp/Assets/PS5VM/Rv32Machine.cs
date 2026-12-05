@@ -5,7 +5,7 @@ using System.Collections.Generic;
 
 namespace Ps5Vm
 {
-    public sealed class Rv32Machine
+    public sealed partial class Rv32Machine
     {
         public const int MemoryBytes = 64 * 1024 * 1024;
         public const uint RamBase = 0x80000000;

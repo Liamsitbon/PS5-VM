@@ -12,6 +12,9 @@ import sys
 import time
 
 
+KEYS = ("up", "down", "left", "right", "enter", "escape", "tab", "backspace")
+
+
 def read_line(stream):
     response = stream.readline(128)
     if not response.endswith(b"\n"):
@@ -57,6 +60,13 @@ def send(tls, stream, command):
     return read_line(stream) == b"OK"
 
 
+def send_key(tls, stream, key):
+    if key not in KEYS:
+        raise ValueError("Unknown guest key.")
+    tls.sendall(b"KEY " + key.upper().encode("ascii") + b"\n")
+    return read_line(stream) == b"OK"
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("host")
@@ -66,6 +76,7 @@ def main():
     modes.add_argument("--watch", action="store_true", help="Follow the guest screen until Ctrl+C.")
     modes.add_argument("--interactive", action="store_true", help="Send an input line at a time.")
     modes.add_argument("--send", help="Send a line and print the latest preview.")
+    modes.add_argument("--key", choices=KEYS, help="Send one guest key. Arrow keys apply to EFI.")
     args = parser.parse_args()
 
     try:
@@ -74,19 +85,22 @@ def main():
             while True:
                 with connect(args.host, args.port, args.trust, code) as (tls, stream):
                     print(view(tls, stream)[1], flush=True)
-                line = input("Guest input (:interrupt or :quit)> ")
+                line = input("Guest input (:left, :enter, :interrupt, :quit)> ")
                 if line == ":quit":
                     break
                 with connect(args.host, args.port, args.trust, code) as (tls, stream):
-                    if not send(tls, stream, line):
-                        print("Input denied. Enable remote input inside the console app.", file=sys.stderr)
+                    accepted = (send_key(tls, stream, line[1:]) if line.startswith(":") and line[1:] in KEYS
+                                else send(tls, stream, line))
+                    if not accepted:
+                        print("Input denied. Check the remote input setting and guest type.", file=sys.stderr)
                 time.sleep(0.3)
             return 0
 
         with connect(args.host, args.port, args.trust, code) as (tls, stream):
-            if args.send is not None:
-                if not send(tls, stream, args.send):
-                    raise OSError("Input was denied. Enable remote input inside the console app.")
+            if args.key is not None or args.send is not None:
+                accepted = send_key(tls, stream, args.key) if args.key else send(tls, stream, args.send)
+                if not accepted:
+                    raise OSError("Input was denied. Check the remote input setting and guest type.")
                 time.sleep(0.5)
             if args.watch:
                 previous = None

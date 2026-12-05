@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Globalization;
 using System.IO;
 using System.Linq;
 
@@ -59,6 +60,26 @@ namespace Ps5Vm
         internal static bool HasExtension(string path, string extension)
         {
             return string.Equals(Path.GetExtension(path), extension, StringComparison.OrdinalIgnoreCase);
+        }
+
+        internal static string Describe(string path)
+        {
+            if (path == null)
+                return "Built-in RV32 guest self-test";
+
+            var file = new FileInfo(path);
+            string size = file.Length.ToString("N0", CultureInfo.InvariantCulture) + " bytes";
+            if (HasExtension(path, ".efi"))
+                return size + " · " + Rv32EfiImage.DescribeHeader(path);
+            if (HasExtension(path, ".img"))
+                return size + (file.Length > 0 && file.Length % 512 == 0
+                    ? " · Raw PC disk, 512-byte sectors" : " · Raw PC disks need at least one complete 512-byte sector");
+            if (HasExtension(path, ".iso"))
+            {
+                string disk = FindPairedDisk(path);
+                return size + (disk == null ? " · Installer with no matching raw disk" : " · Paired disk: " + Path.GetFileName(disk));
+            }
+            return size + " · Flat RV32 guest image";
         }
 
         private static void AddFolder(DirectoryInfo folder, bool searchEfi, List<string> guests, HashSet<string> seen)

@@ -14,6 +14,13 @@ internal static class Verify
             return CheckEfi(args[1]);
         if (args.Length == 2 && args[0] == "--efi-input")
             return CheckEfiInput(args[1]);
+        if (args.Length == 2 && args[0] == "--efi-state")
+            return CheckEfiState(args[1]);
+        if (args.Length == 2 && args[0] == "--inspect-media")
+        {
+            Console.WriteLine(GuestMediaCatalog.Describe(args[1]));
+            return 0;
+        }
         if (args.Length == 2 && args[0] == "--list-media")
         {
             var paths = GuestMediaCatalog.Find(args[1], true);
@@ -25,9 +32,15 @@ internal static class Verify
         }
         if (args.Length == 3 && args[0] == "--remote")
             return CheckRemote(args[1], args[2]);
+        if (args.Length == 3 && args[0] == "--remote-efi")
+            return CheckRemote(args[1], args[2], true);
+        bool checkpointLinux = args.Length == 3 && args[0] == "--linux-state";
+        if (checkpointLinux)
+            args = args.Skip(1).ToArray();
         if (args.Length != 2)
         {
-            Console.Error.WriteLine("Usage: Verification IMAGE DTB");
+            Console.Error.WriteLine("Usage: Verification [--linux-state] IMAGE DTB | --efi[-input|-state] EFI | " +
+                "--list-media FOLDER | --inspect-media FILE | --remote IDENTITY DTB | --remote-efi IDENTITY EFI");
             return 2;
         }
 
@@ -41,7 +54,7 @@ internal static class Verify
         long previous = 0;
         bool sent = false;
         int phase = 0;
-        var vm = new Rv32Machine(File.ReadAllBytes(args[0]), deviceTree, value =>
+        Action<byte> capture = value =>
         {
             output.Append((char)value);
             line.Append((char)value);
@@ -50,7 +63,8 @@ internal static class Verify
                 Console.Write(line.ToString());
                 line.Clear();
             }
-        });
+        };
+        var vm = new Rv32Machine(File.ReadAllBytes(args[0]), deviceTree, capture);
 
         for (int batch = 0; vm.Running && timer.Elapsed.TotalSeconds < 22; batch++)
         {
@@ -84,6 +98,21 @@ internal static class Verify
             }
             if (phase == 2 && serial.Contains("\nAPP_VM_COMMAND_OK\r"))
             {
+                if (checkpointLinux)
+                {
+                    var folder = Directory.CreateTempSubdirectory("ps5vm-linux-state-");
+                    try
+                    {
+                        var state = Rv32SaveState.Save(folder.FullName, "Linux RV32", false, vm, serial);
+                        vm = Rv32SaveState.Load(state.Path, capture).Machine;
+                    }
+                    finally
+                    {
+                        folder.Delete(recursive: true);
+                    }
+                    previous = timer.ElapsedTicks * 1000000 / Stopwatch.Frequency;
+                    Console.WriteLine("Linux state restored at the BusyBox shell.");
+                }
                 foreach (char value in "poweroff -f\r")
                     vm.SendInput((byte)value);
                 phase = 3;
@@ -128,25 +157,87 @@ internal static class Verify
             vm.StopReason == "EFI application returned 0x00000000" ? 0 : 1;
     }
 
-    private static int CheckRemote(string identity, string deviceTree)
+    private static int CheckEfiState(string file)
+    {
+        var directory = Directory.CreateTempSubdirectory("ps5vm-state-");
+        try
+        {
+            var terminal = new TerminalOutput();
+            var machine = Rv32Machine.StartEfi(File.ReadAllBytes(file), terminal.Write);
+            machine.RunSlice(50000, 1000);
+            if (!machine.WaitingForEfiKey || !machine.SendEfiKey(4))
+                return 1;
+
+            string preview = terminal.Tail(100);
+            var state = Rv32SaveState.Save(directory.FullName, "Interactive EFI", false, machine, preview);
+            var terminalAfterRestore = new TerminalOutput();
+            var loaded = Rv32SaveState.Load(state.Path, terminalAfterRestore.Write);
+            if (!loaded.Machine.WaitingForEfiKey || loaded.Machine.Cycles != machine.Cycles ||
+                loaded.Machine.ProgramCounter != machine.ProgramCounter || loaded.Terminal != preview ||
+                Rv32SaveState.List(directory.FullName).Single().Path != state.Path)
+                return 1;
+
+            loaded.Machine.RunSlice(50000, 1000);
+            if (!loaded.Machine.WaitingForEfiKey || !loaded.Machine.SendEfiKey(0, 'q'))
+                return 1;
+            loaded.Machine.RunSlice(50000, 1000);
+            if (!terminalAfterRestore.Tail(100).Contains("EFI keyboard OK") ||
+                loaded.Machine.StopReason != "EFI application returned 0x00000000")
+                return 1;
+
+            using (var stateFile = File.Open(state.Path, FileMode.Open, FileAccess.ReadWrite))
+            {
+                stateFile.Position = stateFile.Length - 1;
+                int original = stateFile.ReadByte();
+                stateFile.Position--;
+                stateFile.WriteByte((byte)(original ^ 1));
+            }
+            try
+            {
+                Rv32SaveState.Load(state.Path, _ => { });
+                return 1;
+            }
+            catch (InvalidDataException error)
+            {
+                if (!error.Message.Contains("checksum"))
+                    throw;
+            }
+            Console.WriteLine("RV32 state restored EFI execution and queued input. Corrupt state rejected.");
+            return 0;
+        }
+        finally
+        {
+            directory.Delete(recursive: true);
+        }
+    }
+
+    private static int CheckRemote(string identity, string guestFile, bool efi = false)
     {
         var terminal = new TerminalOutput();
-        var vm = new Rv32Machine(DemoGuest.Image(), File.ReadAllBytes(deviceTree), terminal.Write);
+        byte[] image = File.ReadAllBytes(guestFile);
+        var vm = efi ? Rv32Machine.StartEfi(image, terminal.Write)
+            : new Rv32Machine(DemoGuest.Image(), image, terminal.Write);
         using (var remote = new RemoteSerial(IPAddress.Loopback, 0, Path.Combine(identity, "remote.pfx"),
             File.ReadAllText(Path.Combine(identity, "remote-password.txt")).Trim()))
         {
+            remote.SelectGuest(efi);
             Console.WriteLine($"{remote.Port} {remote.PairingCode}");
             var timer = Stopwatch.StartNew();
             while (timer.Elapsed.TotalSeconds < 25)
             {
-                while (remote.TryDequeue(out byte value)) vm.SendInput(value);
+                remote.ApplyInput(vm, 4096);
                 vm.RunSlice(10000, 2000);
                 remote.Publish(terminal.Tail(20));
                 string output = terminal.Tail(20);
                 if (File.Exists(Path.Combine(identity, "allow-input")))
                     remote.InputAllowed = true;
                 if (File.Exists(Path.Combine(identity, "finished")))
-                    return output.Contains("REMOTE_ECHO_OK") && vm.StopReason == "Guest powered off" ? 0 : 1;
+                {
+                    bool passed = efi ? output.Contains("EFI keyboard OK") &&
+                        vm.StopReason == "EFI application returned 0x00000000"
+                        : output.Contains("REMOTE_ECHO_OK") && vm.StopReason == "Guest powered off";
+                    return passed ? 0 : 1;
+                }
                 System.Threading.Thread.Sleep(2);
             }
             return 1;

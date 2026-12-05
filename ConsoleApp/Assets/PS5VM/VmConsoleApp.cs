@@ -14,16 +14,25 @@ namespace Ps5Vm
             internal readonly string Label;
             internal readonly string ImagePath;
             internal readonly string Location;
-            internal bool IsEfi => GuestMediaCatalog.HasExtension(ImagePath, ".efi");
+            private readonly Rv32SaveState.Loaded restored;
+            internal bool IsSelfTest => restored?.Description.IsSelfTest ?? ImagePath == null;
+            internal bool IsEfi => restored?.Machine.IsEfi ?? GuestMediaCatalog.HasExtension(ImagePath, ".efi");
             internal bool IsIso => GuestMediaCatalog.HasExtension(ImagePath, ".iso");
             internal bool IsPc => IsIso || GuestMediaCatalog.HasExtension(ImagePath, ".img");
-            internal string MediaType => ImagePath == null ? "Self-test" : IsEfi ? "RV32 EFI" :
+            internal string MediaType => IsSelfTest ? "Self-test" : IsEfi ? "RV32 EFI" :
                 IsIso ? "PC installer" : IsPc ? "PC raw disk" : "RV32 image";
             internal Guest(string label, string imagePath, string location)
             {
                 Label = label;
                 ImagePath = imagePath;
                 Location = location;
+            }
+
+            internal Guest(Rv32SaveState.Loaded state)
+            {
+                restored = state;
+                Label = state.Description.Title;
+                Location = "Save state";
             }
         }
 
@@ -51,13 +60,19 @@ namespace Ps5Vm
         private int terminalRevision = -1;
         private bool paused, commandFocus, captureKeyboard;
         private bool navigationHeld, lastVertical;
-        private bool showingMedia;
+        private const int StatesPerPage = 7;
+        private bool showingMedia, showingStates;
+        private int stateSelection;
+        private bool stateNavigationHeld;
+        private IReadOnlyList<Rv32SaveState.Entry> savedStates = Array.Empty<Rv32SaveState.Entry>();
         private string externalMediaRoot = "";
         private string mediaRootDraft = "";
         private ushort controllerEfiKey;
         private string notice = "";
         private string command = "";
         private string terminalText = "";
+        private Guest inspectedGuest;
+        private string mediaDetails = "";
         private GUIStyle titleStyle, labelStyle, mutedStyle, monoStyle, buttonStyle, selectedStyle;
         private GUIStyle fieldStyle;
         private Font terminalFont;
@@ -74,8 +89,9 @@ namespace Ps5Vm
 
         private string MediaDirectory => Path.Combine(Application.streamingAssetsPath, "PS5VM");
         private string SavedMediaRoot => Path.Combine(Application.persistentDataPath, "media-root.txt");
+        private string SaveStateDirectory => Path.Combine(Application.persistentDataPath, "VmSaveStates");
         private string[] Commands => active?.IsEfi == true || active?.IsPc == true ? EfiCommands :
-            active?.ImagePath == null ? DemoCommands : LinuxCommands;
+            active == null || active.IsSelfTest ? DemoCommands : LinuxCommands;
 
         private void Awake()
         {
@@ -87,6 +103,7 @@ namespace Ps5Vm
         private void RefreshGuests()
         {
             string selected = guests.Count > 0 ? guests[guestIndex].ImagePath : null;
+            inspectedGuest = null;
             guests.Clear();
             guests.Add(new Guest("Guest self-test", null, "Built in"));
             try
@@ -187,7 +204,7 @@ namespace Ps5Vm
                     pc = new NativePcGuest(firmware, guest.ImagePath, guest.IsIso);
                 }
                 terminal.Clear();
-                remote?.ClearInput();
+                remote?.SelectGuest(guest.IsEfi);
                 if (remote != null && guest.IsPc)
                     remote.InputAllowed = false;
                 active = guest;
@@ -236,6 +253,84 @@ namespace Ps5Vm
             command = "";
         }
 
+        private void OpenSaveStates()
+        {
+            showingMedia = false;
+            showingStates = true;
+            captureKeyboard = false;
+            stateNavigationHeld = false;
+            RefreshSaveStates();
+        }
+
+        private void RefreshSaveStates()
+        {
+            try
+            {
+                savedStates = Rv32SaveState.List(SaveStateDirectory);
+                stateSelection = Mathf.Clamp(stateSelection, 0, Math.Max(0, savedStates.Count - 1));
+            }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException)
+            {
+                notice = error.Message;
+            }
+        }
+
+        private void SaveGuestState()
+        {
+            if (vm == null || !vm.Running || active == null)
+                return;
+            try
+            {
+                Rv32SaveState.Save(SaveStateDirectory, active.Label, active.IsSelfTest, vm, terminal.Tail(100));
+                stateSelection = 0;
+                RefreshSaveStates();
+                notice = "Saved RV32 guest state";
+            }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
+                error is ArgumentException || error is InvalidDataException || error is NotSupportedException)
+            {
+                notice = error.Message;
+            }
+            finally
+            {
+                lastClock = Stopwatch.GetTimestamp();
+            }
+        }
+
+        private void RestoreGuestState()
+        {
+            if (savedStates.Count == 0)
+                return;
+            try
+            {
+                var restored = Rv32SaveState.Load(savedStates[stateSelection].Path, terminal.Write);
+                ClosePc();
+                vm = restored.Machine;
+                active = new Guest(restored);
+                paused = true;
+                terminal.Clear();
+                foreach (byte value in Encoding.ASCII.GetBytes(restored.Terminal))
+                    terminal.Write(value);
+                command = "";
+                commandIndex = 0;
+                commandFocus = false;
+                showingStates = false;
+                captureKeyboard = false;
+                lastClock = Stopwatch.GetTimestamp();
+                if (remote != null)
+                {
+                    remote.InputAllowed = false;
+                    remote.SelectGuest(restored.Machine.IsEfi);
+                }
+                notice = "Restored RV32 guest. Select Resume to continue.";
+            }
+            catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
+                error is ArgumentException || error is InvalidDataException)
+            {
+                notice = error.Message;
+            }
+        }
+
         private void PauseOrResume()
         {
             if ((vm == null || !vm.Running) && (pc == null || pc.StopReason != null)) return;
@@ -248,7 +343,7 @@ namespace Ps5Vm
             vm = null;
             ClosePc();
             active = null;
-            remote?.ClearInput();
+            remote?.SelectGuest(false);
             paused = false;
             notice = "VM stopped";
         }
@@ -296,6 +391,7 @@ namespace Ps5Vm
                 byte[] password = ReadLimited(Path.Combine(folder, "remote-password.txt"), 1024);
                 remote = new RemoteSerial(System.Net.IPAddress.Any, 48290, Path.Combine(folder, "remote.pfx"),
                     Encoding.ASCII.GetString(password).Trim());
+                remote.SelectGuest(vm?.IsEfi == true);
                 sharedRevision = -1;
                 nextPreview = 0;
                 notice = "Remote console listening in view-only mode";
@@ -314,8 +410,7 @@ namespace Ps5Vm
             if (vm != null && vm.Running)
             {
                 if (!paused)
-                    for (int i = 0; i < 256 && remote.TryDequeue(out byte value); i++)
-                        if (!vm.SendInput(value)) break;
+                    remote.ApplyInput(vm, 256);
             }
             else
                 remote.ClearInput();
@@ -358,6 +453,18 @@ namespace Ps5Vm
 
         private void ReadController()
         {
+            if (!captureKeyboard && (Input.GetKeyDown(KeyCode.F6) ||
+                (Input.GetKey(KeyCode.JoystickButton2) && Input.GetKeyDown(KeyCode.JoystickButton3))))
+            {
+                if (showingStates) showingStates = false;
+                else OpenSaveStates();
+                return;
+            }
+            if (showingStates)
+            {
+                ReadSaveStateControls();
+                return;
+            }
             if (showingMedia)
             {
                 if (Input.GetKeyDown(KeyCode.JoystickButton1))
@@ -429,6 +536,22 @@ namespace Ps5Vm
             if (Input.GetKeyDown(KeyCode.JoystickButton2)) PauseOrResume();
             if (Input.GetKeyDown(KeyCode.JoystickButton3) && vm != null && vm.Running)
                 vm.SendInput(3);
+        }
+
+        private void ReadSaveStateControls()
+        {
+            if (Input.GetKeyDown(KeyCode.JoystickButton1))
+            {
+                showingStates = false;
+                return;
+            }
+            float y = Input.GetAxisRaw("PS5 VM Stick Y");
+            bool moved = Mathf.Abs(y) > 0.6f;
+            if (moved && !stateNavigationHeld)
+                stateSelection = Mathf.Clamp(stateSelection + (y > 0 ? -1 : 1), 0, Math.Max(0, savedStates.Count - 1));
+            stateNavigationHeld = moved;
+            if (Input.GetKeyDown(KeyCode.JoystickButton2)) SaveGuestState();
+            if (Input.GetKeyDown(KeyCode.JoystickButton0)) RestoreGuestState();
         }
 
         private void ReadEfiController()
@@ -514,7 +637,7 @@ namespace Ps5Vm
 
             GUI.Label(new Rect(52, 35, 440, 52), "PS5 VM", titleStyle);
             string subtitle = remote == null ? (pc == null ? "RISC-V guest console" : "Legacy x86 PC guest") :
-                $"TLS port {remote.Port}   ·   Pairing code {remote.PairingCode}";
+                $"TLS port {remote.Port}   ·   Pairing code {remote.PairingCode}   ·   {remote.AuthenticatedClients} connected";
             GUI.Label(new Rect(54, 88, 770, 26), subtitle, mutedStyle);
             if (Button(new Rect(467, 48, 161, 32), remote == null ? "Start remote" : "Stop remote"))
                 ToggleRemote();
@@ -531,10 +654,12 @@ namespace Ps5Vm
                 $"PC 0x{vm.ProgramCounter:X8}    •    {vm.Cycles:N0} guest cycles", mutedStyle);
 
             DrawGuests();
-            if (showingMedia) DrawMediaSettings();
+            if (showingStates) DrawSaveStates();
+            else if (showingMedia) DrawMediaSettings();
             else if (pc != null) DrawPc();
             else DrawTerminal();
-            string controls = active?.IsEfi == true && vm?.Running == true ?
+            string controls = showingStates ? "Controller   Stick: select save   |   Confirm: restore   |   Square: save   |   Back: close" :
+                active?.IsEfi == true && vm?.Running == true ?
                 "EFI controls   Stick: arrow keys   |   Confirm: Enter   |   Back: Escape   |   Square: pause   |   Triangle: stop" :
                 pc != null ?
                 "Click the VGA display for mouse input   |   Controller: stick sends arrow keys, confirm sends Enter" :
@@ -550,6 +675,7 @@ namespace Ps5Vm
             if (Button(new Rect(169, 143, 87, 30), "USB / SSD", showingMedia))
             {
                 showingMedia = !showingMedia;
+                showingStates = false;
                 mediaRootDraft = externalMediaRoot;
                 captureKeyboard = false;
             }
@@ -617,12 +743,68 @@ namespace Ps5Vm
             GUI.Label(new Rect(400, 336, 810, 25), "PC installers use a matching .img file for the writable guest disk.", mutedStyle);
             GUI.Label(new Rect(400, 369, 810, 25), "Custom RV32 EFI apps can be loose .efi files or EFI/BOOT/BOOTRISCV32.EFI.", mutedStyle);
             GUI.Label(new Rect(400, 402, 810, 25), "Stop the guest before removing a drive with a writable disk image.", mutedStyle);
+            var selected = guests[guestIndex];
+            if (inspectedGuest != selected)
+            {
+                inspectedGuest = selected;
+                try
+                {
+                    mediaDetails = GuestMediaCatalog.Describe(selected.ImagePath);
+                }
+                catch (Exception error) when (error is IOException || error is UnauthorizedAccessException ||
+                    error is ArgumentException || error is NotSupportedException)
+                {
+                    mediaDetails = error.Message;
+                }
+            }
+            GUI.Label(new Rect(400, 453, 810, 26), "Selected media", labelStyle);
+            GUI.Label(new Rect(400, 484, 810, 25), selected.Label + "   ·   " + selected.Location, mutedStyle);
+            GUI.Label(new Rect(400, 518, 810, 25), mediaDetails, mutedStyle);
+        }
+
+        private void DrawSaveStates()
+        {
+            Fill(new Rect(383, 126, 845, 514), Panel);
+            GUI.Label(new Rect(400, 142, 600, 28), "RV32 save states", labelStyle);
+            if (Button(new Rect(1116, 143, 94, 30), "Back"))
+            {
+                showingStates = false;
+                return;
+            }
+            bool previousEnabled = GUI.enabled;
+            GUI.enabled = previousEnabled && vm?.Running == true;
+            if (Button(new Rect(400, 188, 161, 34), "Save current guest")) SaveGuestState();
+            GUI.enabled = previousEnabled && savedStates.Count > 0;
+            if (Button(new Rect(573, 188, 145, 34), "Restore selected", true)) RestoreGuestState();
+            GUI.enabled = previousEnabled;
+            if (savedStates.Count == 0)
+            {
+                GUI.Label(new Rect(400, 243, 800, 27), "No RV32 save states in app storage.", mutedStyle);
+                return;
+            }
+
+            int first = (stateSelection / StatesPerPage) * StatesPerPage;
+            int last = Math.Min(first + StatesPerPage, savedStates.Count);
+            for (int index = first; index < last; index++)
+            {
+                var state = savedStates[index];
+                int y = 244 + (index - first) * 40;
+                if (Button(new Rect(400, y, 565, 33), state.Title, index == stateSelection))
+                    stateSelection = index;
+                GUI.Label(new Rect(975, y + 4, 225, 25), state.CreatedUtc.ToLocalTime().ToString("g"), mutedStyle);
+            }
+            if (first > 0 && Button(new Rect(400, 552, 133, 34), "Previous page"))
+                stateSelection = first - StatesPerPage;
+            if (last < savedStates.Count && Button(new Rect(546, 552, 133, 34), "Next page"))
+                stateSelection = last;
+            GUI.Label(new Rect(400, 595, 800, 25), "A restored guest starts paused. Each save contains the guest RAM.", mutedStyle);
         }
 
         private void DrawPc()
         {
             Fill(new Rect(383, 126, 845, 514), Panel);
             GUI.Label(new Rect(400, 142, 680, 28), active.Label, labelStyle);
+            if (Button(new Rect(1116, 143, 94, 30), "States")) OpenSaveStates();
             Rect screen = new Rect(498, 173, 610, 457.5f);
             Fill(screen, Terminal);
             if (pc.Texture != null)
@@ -651,6 +833,7 @@ namespace Ps5Vm
         {
             Fill(new Rect(383, 126, 845, 514), Panel);
             GUI.Label(new Rect(400, 142, 600, 28), active == null ? "Serial terminal" : active.Label, labelStyle);
+            if (Button(new Rect(1009, 142, 95, 30), "States")) OpenSaveStates();
             if (Button(new Rect(1116, 142, 94, 30), "Clear")) terminal.Clear();
             Fill(new Rect(400, 181, 810, 394), Terminal);
             if (terminalRevision != terminal.Revision)

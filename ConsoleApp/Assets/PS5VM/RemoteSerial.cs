@@ -22,14 +22,36 @@ namespace Ps5Vm
         private readonly TcpListener listener;
         private readonly X509Certificate2 certificate;
         private readonly HashSet<TcpClient> clients = new HashSet<TcpClient>();
-        private readonly Queue<byte> pending = new Queue<byte>();
+        private readonly Queue<KeyInput> pending = new Queue<KeyInput>();
         private readonly byte[] pairing;
         private readonly Thread worker;
         private byte[] frame = Encoding.UTF8.GetBytes("Waiting for a guest\n");
-        private bool stopped, inputAllowed;
+        private bool stopped, inputAllowed, efiKeys;
+        private int authenticatedClients;
+
+        private readonly struct KeyInput
+        {
+            internal readonly byte Character;
+            internal readonly ushort EfiScan;
+
+            internal KeyInput(byte character, ushort efiScan = 0)
+            {
+                Character = character;
+                EfiScan = efiScan;
+            }
+
+            internal bool Apply(Rv32Machine guest)
+            {
+                return EfiScan != 0 ? guest.SendEfiKey(EfiScan) : guest.SendInput(Character);
+            }
+        }
 
         public int Port { get; }
         public string PairingCode => Encoding.ASCII.GetString(pairing);
+        public int AuthenticatedClients
+        {
+            get { lock (gate) return authenticatedClients; }
+        }
 
         public bool InputAllowed
         {
@@ -85,15 +107,28 @@ namespace Ps5Vm
             lock (gate) pending.Clear();
         }
 
-        public bool TryDequeue(out byte value)
+        internal void SelectGuest(bool acceptsEfiKeys)
         {
             lock (gate)
             {
-                value = 0;
-                if (pending.Count == 0 || stopped)
-                    return false;
-                value = pending.Dequeue();
-                return true;
+                efiKeys = acceptsEfiKeys;
+                pending.Clear();
+            }
+        }
+
+        internal int ApplyInput(Rv32Machine guest, int maximum)
+        {
+            lock (gate)
+            {
+                int count = 0;
+                while (!stopped && inputAllowed && count < maximum && pending.Count != 0)
+                {
+                    if (!pending.Peek().Apply(guest))
+                        break;
+                    pending.Dequeue();
+                    count++;
+                }
+                return count;
             }
         }
 
@@ -147,6 +182,7 @@ namespace Ps5Vm
 
         private void Serve(TcpClient client)
         {
+            bool authenticated = false;
             try
             {
                 using (client)
@@ -163,6 +199,12 @@ namespace Ps5Vm
                             return;
                         }
 
+                        lock (gate)
+                        {
+                            if (stopped) return;
+                            authenticated = true;
+                            authenticatedClients++;
+                        }
                         Write(tls, "OK\n");
                         ServeRequests(tls);
                     }
@@ -179,6 +221,7 @@ namespace Ps5Vm
                 lock (gate)
                 {
                     clients.Remove(client);
+                    if (authenticated) authenticatedClients--;
                     if (stopped && clients.Count == 0)
                         certificate.Dispose();
                 }
@@ -214,6 +257,8 @@ namespace Ps5Vm
                 }
                 else if (request.StartsWith("INPUT ", StringComparison.Ordinal))
                     Write(tls, Enqueue(request.Substring(6)) ? "OK\n" : "DENIED\n");
+                else if (request.StartsWith("KEY ", StringComparison.Ordinal))
+                    Write(tls, EnqueueKey(request.Substring(4)) ? "OK\n" : "DENIED\n");
                 else
                 {
                     Write(tls, "DENIED\n");
@@ -238,7 +283,31 @@ namespace Ps5Vm
             {
                 if (stopped || !inputAllowed || bytes.Length > MaximumQueued - pending.Count)
                     return false;
-                foreach (byte value in bytes) pending.Enqueue(value);
+                foreach (byte value in bytes) pending.Enqueue(new KeyInput(value));
+                return true;
+            }
+        }
+
+        private bool EnqueueKey(string name)
+        {
+            KeyInput input;
+            switch (name)
+            {
+                case "UP": input = new KeyInput(0, 1); break;
+                case "DOWN": input = new KeyInput(0, 2); break;
+                case "RIGHT": input = new KeyInput(0, 3); break;
+                case "LEFT": input = new KeyInput(0, 4); break;
+                case "ENTER": input = new KeyInput(13); break;
+                case "ESCAPE": input = new KeyInput(27); break;
+                case "TAB": input = new KeyInput(9); break;
+                case "BACKSPACE": input = new KeyInput(8); break;
+                default: return false;
+            }
+            lock (gate)
+            {
+                if (stopped || !inputAllowed || pending.Count == MaximumQueued || (input.EfiScan != 0 && !efiKeys))
+                    return false;
+                pending.Enqueue(input);
                 return true;
             }
         }

@@ -1,4 +1,5 @@
 using System;
+using System.IO;
 
 namespace Ps5Vm
 {
@@ -14,6 +15,45 @@ namespace Ps5Vm
         {
             Bytes = bytes;
             EntryPoint = entryPoint;
+        }
+
+        internal static string DescribeHeader(string path)
+        {
+            using (var file = File.OpenRead(path))
+            using (var header = new BinaryReader(file))
+            {
+                if (file.Length < 64 || header.ReadUInt16() != 0x5a4d)
+                    return "Invalid EFI image header";
+                file.Position = 0x3c;
+                uint pe = header.ReadUInt32();
+                if (pe > file.Length - 94)
+                    return "Truncated EFI image header";
+                file.Position = pe;
+                if (header.ReadUInt32() != 0x4550)
+                    return "Invalid EFI PE signature";
+                ushort machine = header.ReadUInt16();
+                file.Position = pe + 20L;
+                ushort optionalSize = header.ReadUInt16();
+                if (optionalSize < 70 || pe + 24L + optionalSize > file.Length)
+                    return "Truncated EFI optional header";
+                file.Position = pe + 24L;
+                ushort magic = header.ReadUInt16();
+                if (magic != 0x10b && magic != 0x20b)
+                    return "Invalid EFI PE format";
+                file.Position = pe + 92L;
+                if (header.ReadUInt16() != 10)
+                    return "PE image is not an EFI application";
+
+                switch (machine)
+                {
+                    case 0x5032: return magic == 0x10b ? "RV32 EFI application header" : "RV32 EFI header has the wrong PE format";
+                    case 0x5064: return magic == 0x20b ? "RV64 EFI application (requires an RV64 backend)" : "RV64 EFI header has the wrong PE format";
+                    case 0x8664: return magic == 0x20b ? "x64 EFI application (requires a PC EFI backend)" : "x64 EFI header has the wrong PE format";
+                    case 0xaa64: return magic == 0x20b ? "ARM64 EFI application (requires an ARM64 backend)" : "ARM64 EFI header has the wrong PE format";
+                    case 0x014c: return magic == 0x10b ? "IA32 EFI application (requires a PC EFI backend)" : "IA32 EFI header has the wrong PE format";
+                    default: return $"EFI application with machine ID 0x{machine:X4}";
+                }
+            }
         }
 
         internal static Rv32EfiImage Load(byte[] file)

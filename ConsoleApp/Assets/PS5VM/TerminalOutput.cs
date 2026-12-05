@@ -30,6 +30,8 @@ namespace Ps5Vm
 
         public string Tail(int maximumLines)
         {
+            if (lines.Count == 0)
+                return line.ToString();
             return string.Join("\n", lines.Skip(Math.Max(0, lines.Count - maximumLines))) + "\n" + line;
         }
 

@@ -22,6 +22,12 @@ The guest list reads the application content under `Assets/StreamingAssets/PS5VM
 
 You can put guest files in the mounted folder itself or create a `PS5VM` library containing one folder per guest. The app offers `.iso` installers and raw `.img` disks as separate boot selections. Select an installer to attach its matching disk, then select the disk to boot the installed guest. RV32 EFI apps can be loose `.efi` files, `EFI/BOOT/BOOTRISCV32.EFI`, or `esp/EFI/BOOT/BOOTRISCV32.EFI` in a guest folder. Access to physical USB or expansion M.2 media still requires validation on a PS5 development kit.
 
+The **USB / SSD** panel shows details for the selected guest, including detected EFI architecture, raw disk size and sector alignment, or the raw disk paired with an installer.
+
+## RV32 save states
+
+Open **States** from the VM display, press F6 outside a text field, or hold Square and press Triangle on the configured controller. **Save current guest** saves the running or paused Linux, demo, or EFI session to application storage. Each state includes 64 MiB of guest RAM, the CPU and devices, pending input, and a serial preview. **Restore selected** opens the session paused. Choose **Resume** to continue. The legacy PC backend uses its writable disk image for persistence.
+
 ## Remote serial console
 
 On a computer with Python 3 and OpenSSL, generate credentials for one installation:
@@ -39,6 +45,8 @@ python3 tools/remote_console.py PS5_LAN_IP --trust /path/to/client-trust.pem --i
 
 The client authenticates the server certificate and prompts for the session code. The connection carries the serial console preview and, when locally enabled, guest keystrokes. Use it on your local network. Stop the remote console from the application to revoke the session. The legacy PC uses its local VGA display and input.
 
+Use `--key left` to send the EFI Left key. In interactive mode, use `:up`, `:down`, `:left`, `:right`, `:enter`, `:escape`, `:tab`, or `:backspace`. Arrow keys require an active EFI guest. View-only sessions can read the preview while input is disabled on the console.
+
 ## Custom RV32 EFI application
 
 The console can load an RV32 PE32 EFI application at base address `0x80200000` with a minimal virtual EFI system table. It supports text output, string testing, an 80×25 mode query, and basic keyboard input, including `ReadKeyStroke`, `CheckEvent`, and `WaitForEvent` for the console key event. Use the text field to send characters. The controller can send arrow keys, Enter and Escape. The runner executes in the guest interpreter and records the application's return status. Supported inputs use the RV32IMA instruction set and either the fixed preferred base or PE HIGHLOW relocations. PC EFI, EFI drivers and OS bootloaders require further firmware services and CPU backends.
@@ -55,6 +63,8 @@ python3 tools/pack_rv32_efi.py hello.bin "Assets/StreamingAssets/PS5VM/Hello RV3
 Put your own `.efi` in a guest media folder to select it in the application. The wrapper takes a flat program with its entry point in the first instruction. The header layout uses the [UEFI system table specification](https://uefi.org/specs/UEFI/2.11/04_EFI_System_Table.html).
 
 Build `examples/interactive_efi.S` with the same commands to try the virtual console's input. The example waits for Left and then `q`, prints the result, and returns. The verification runner can check the same program automatically using `--efi-input PATH`.
+
+`dotnet run --project Verification -- --efi-state PATH` checks that the same example resumes with queued input and that a damaged save is rejected. Use `--inspect-media FILE` with the verification runner to see the same media details as the console app.
 
 ## Legacy PC and Windows media
 
@@ -88,5 +98,7 @@ Use the .NET 10 SDK to exercise the same managed interpreter independently of Un
 dotnet run --project Verification --configuration Release -- \
   "Assets/StreamingAssets/PS5VM/Linux 6.8 RV32.bin" Assets/StreamingAssets/PS5VM/default.dtb
 ```
+
+Add `--linux-state` before the image path to save and restore Linux at the BusyBox shell before requesting poweroff.
 
 The interpreter and default board follow [mini-rv32ima](https://github.com/cnlohr/mini-rv32ima/tree/84858f58cb41899705e2ff2d6ee3b2d5c0795bfe) by Charles Lohr under MIT. The optional Linux image comes from [mini-rv32ima-images](https://github.com/cnlohr/mini-rv32ima-images/tree/7da8c6e486b7d510426b5c2283cd338abcf04eb7). Unity's [PlayStation development page](https://unity.com/solutions/playstation) explains how to obtain the platform tools.
